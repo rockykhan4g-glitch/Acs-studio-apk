@@ -1,0 +1,6 @@
+{
+  "name": "ACS Studio",
+  "description": "Mobile-first Android IDE for creating, editing, and building APKs directly on your phone with English and Bangla support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
