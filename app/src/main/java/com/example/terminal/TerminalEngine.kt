@@ -377,33 +377,46 @@ class TerminalEngine(
 
     private suspend fun evaluateJsInWebView(jsCode: String): String = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
-            val webView = WebView(context)
-            webView.settings.javaScriptEnabled = true
-            val wrapped = """
-                (function() {
-                    var __logs = [];
-                    var __origLog = console.log;
-                    console.log = function() {
-                        __logs.push(Array.prototype.slice.call(arguments).join(' '));
-                    };
-                    try {
-                        var __res = eval(${JSONObject.quote(jsCode)});
-                        if (__res !== undefined && __logs.length === 0) {
-                            __logs.push(String(__res));
+            val webView = try {
+                WebView(context)
+            } catch (t: Throwable) {
+                if (cont.isActive) cont.resume("Error: WebView runtime unavailable (${t.message ?: "unknown"})")
+                return@suspendCancellableCoroutine
+            }
+            cont.invokeOnCancellation {
+                runCatching { webView.destroy() }
+            }
+            try {
+                webView.settings.javaScriptEnabled = true
+                val wrapped = """
+                    (function() {
+                        var __logs = [];
+                        var __origLog = console.log;
+                        console.log = function() {
+                            __logs.push(Array.prototype.slice.call(arguments).join(' '));
+                        };
+                        try {
+                            var __res = eval(${JSONObject.quote(jsCode)});
+                            if (__res !== undefined && __logs.length === 0) {
+                                __logs.push(String(__res));
+                            }
+                            return __logs.length > 0 ? __logs.join('\n') : '(executed with no output)';
+                        } catch (e) {
+                            return e.name + ': ' + e.message;
                         }
-                        return __logs.length > 0 ? __logs.join('\n') : '(executed with no output)';
-                    } catch (e) {
-                        return e.name + ': ' + e.message;
-                    }
-                })();
-            """.trimIndent()
-            webView.evaluateJavascript(wrapped) { raw ->
-                val cleaned = runCatching {
-                    if (raw == null || raw == "null") "(no output)"
-                    else JSONObject("{\"v\":$raw}").getString("v")
-                }.getOrDefault(raw ?: "(no output)")
-                webView.destroy()
-                if (cont.isActive) cont.resume(cleaned)
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(wrapped) { raw ->
+                    val cleaned = runCatching {
+                        if (raw == null || raw == "null") "(no output)"
+                        else JSONObject("{\"v\":$raw}").getString("v")
+                    }.getOrDefault(raw ?: "(no output)")
+                    runCatching { webView.destroy() }
+                    if (cont.isActive) cont.resume(cleaned)
+                }
+            } catch (t: Throwable) {
+                runCatching { webView.destroy() }
+                if (cont.isActive) cont.resume("Error: ${t.message ?: "JS execution failed"}")
             }
         }
     }

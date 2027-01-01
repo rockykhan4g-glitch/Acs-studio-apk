@@ -1,0 +1,203 @@
+name: Android APK Build & Telegram Delivery
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build variant (debug or release)"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+      telegram_chat_id:
+        description: "Optional Telegram Chat ID override"
+        required: false
+        default: ""
+        type: string
+      note:
+        description: "Optional build note"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types:
+      - telegram-build
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build & Package APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -x "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Prepare Gradle wrapper & debug keystore
+        shell: bash
+        run: |
+          chmod +x gradlew
+          if [ -f "debug.keystore.base64" ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated fallback debug.keystore"
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon
+
+      - name: Determine build variant
+        id: variant
+        shell: bash
+        env:
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type || github.event.client_payload.build_type || 'debug' }}
+          HAS_RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        run: |
+          if [ "${INPUT_BUILD_TYPE}" = "release" ] && [ "${HAS_RELEASE_KEYSTORE}" = "true" ]; then
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            if [ "${INPUT_BUILD_TYPE}" = "release" ]; then
+              echo "::warning::Release keystore secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Falling back to Debug APK."
+            fi
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Debug APK
+        if: steps.variant.outputs.mode == 'debug'
+        shell: bash
+        run: |
+          ./gradlew assembleDebug --no-daemon
+          mkdir -p build_artifacts
+          APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "${APK_SRC}" ]; then
+            echo "No debug APK produced!" >&2
+            exit 1
+          fi
+          OUT_NAME="ACS-Studio-debug-${GITHUB_RUN_NUMBER}.apk"
+          cp "${APK_SRC}" "build_artifacts/${OUT_NAME}"
+          echo "APK_PATH=build_artifacts/${OUT_NAME}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${OUT_NAME}" >> "$GITHUB_ENV"
+          echo "APK_SIZE=$(du -h "build_artifacts/${OUT_NAME}" | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: Build Release APK
+        if: steps.variant.outputs.mode == 'release'
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "${RELEASE_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 -d > my-upload-key.jks
+          export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          ./gradlew assembleRelease --no-daemon
+          rm -f "${KEYSTORE_PATH}"
+          mkdir -p build_artifacts
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "${APK_SRC}" ]; then
+            echo "No release APK produced!" >&2
+            exit 1
+          fi
+          OUT_NAME="ACS-Studio-release-${GITHUB_RUN_NUMBER}.apk"
+          cp "${APK_SRC}" "build_artifacts/${OUT_NAME}"
+          echo "APK_PATH=build_artifacts/${OUT_NAME}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${OUT_NAME}" >> "$GITHUB_ENV"
+          echo "APK_SIZE=$(du -h "build_artifacts/${OUT_NAME}" | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ACS-Studio-${{ steps.variant.outputs.mode }}-APK
+          path: build_artifacts/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Write job summary
+        shell: bash
+        run: |
+          {
+            echo "## ACS Studio APK Build"
+            echo "- **Variant:** \`${{ steps.variant.outputs.mode }}\`"
+            echo "- **File:** \`${APK_NAME}\`"
+            echo "- **Size:** \`${APK_SIZE}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send APK to Telegram
+        if: always()
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TARGET_CHAT_ID: ${{ github.event.inputs.telegram_chat_id || github.event.client_payload.chat_id || secrets.TELEGRAM_CHAT_ID }}
+          BUILD_NOTE: ${{ github.event.inputs.note || github.event.client_payload.note || '' }}
+          BUILD_VARIANT: ${{ steps.variant.outputs.mode }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TARGET_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping Telegram upload."
+            exit 0
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "${JOB_STATUS}" = "success" ] && [ -n "${APK_PATH:-}" ] && [ -f "${APK_PATH}" ]; then
+            CAPTION=$(printf "✅ ACS Studio APK Built!\n📦 File: %s\n📏 Size: %s\n⚙️ Mode: %s\n🔖 Commit: %s" \
+              "${APK_NAME}" "${APK_SIZE}" "${BUILD_VARIANT}" "${GITHUB_SHA::7}")
+            if [ -n "${BUILD_NOTE}" ]; then
+              CAPTION=$(printf "%s\n📝 Note: %s" "${CAPTION}" "${BUILD_NOTE}")
+            fi
+            RESP=$(curl -sS -F "chat_id=${TARGET_CHAT_ID}" \
+              -F "document=@${APK_PATH}" \
+              -F "caption=${CAPTION}" \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument")
+            echo "Telegram API response: ${RESP}"
+            if ! echo "${RESP}" | grep -q '"ok":true'; then
+              echo "::warning::Telegram sendDocument returned unexpected response: ${RESP}"
+            fi
+          else
+            MSG=$(printf "❌ ACS Studio APK Build Failed (%s)\n🔖 Commit: %s\n🔗 Logs: %s" \
+              "${BUILD_VARIANT}" "${GITHUB_SHA::7}" "${RUN_URL}")
+            curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -d "chat_id=${TARGET_CHAT_ID}" \
+              --data-urlencode "text=${MSG}" || true
+          fi

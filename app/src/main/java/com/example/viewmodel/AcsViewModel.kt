@@ -344,15 +344,22 @@ class AcsViewModel(application: Application) : AndroidViewModel(application) {
         _openTabs.value = tabs
     }
 
+    private suspend fun saveAllOpenTabsInternal(): Boolean {
+        var savedAny = false
+        val updated = _openTabs.value.map { tab ->
+            if (tab.isModified) {
+                workspaceRepo.writeFileText(tab.filePath, tab.content)
+                savedAny = true
+                tab.copy(savedContent = tab.content)
+            } else tab
+        }
+        _openTabs.value = updated
+        return savedAny
+    }
+
     fun saveAllOpenTabs() {
         viewModelScope.launch {
-            val updated = _openTabs.value.map { tab ->
-                if (tab.isModified) {
-                    workspaceRepo.writeFileText(tab.filePath, tab.content)
-                    tab.copy(savedContent = tab.content)
-                } else tab
-            }
-            _openTabs.value = updated
+            saveAllOpenTabsInternal()
             showMessage("Saved all open files")
         }
     }
@@ -498,7 +505,7 @@ class AcsViewModel(application: Application) : AndroidViewModel(application) {
     fun buildActiveProject() {
         val project = _activeProject.value ?: return
         viewModelScope.launch {
-            saveAllOpenTabs()
+            saveAllOpenTabsInternal()
             _showBuildSheet.value = true
             buildEngine.buildProject(File(project.folderPath), settings.value)
         }

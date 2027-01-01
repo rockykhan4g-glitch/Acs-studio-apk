@@ -42,8 +42,8 @@ import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PostAdd
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
@@ -171,7 +171,7 @@ fun IdeEditorScreen(
                                 newEntryName = ""
                                 createDialogIsDir = false
                             }) {
-                                Icon(Icons.Rounded.NoteAdd, contentDescription = strings.newFile)
+                                Icon(Icons.Rounded.PostAdd, contentDescription = strings.newFile)
                             }
                             IconButton(onClick = {
                                 newEntryName = ""
